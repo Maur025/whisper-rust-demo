@@ -4,4 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+audioadapter-buffers = "5.2.0"
+cpal = "0.18.2"
+ctrlc = "3.5.4"
+hound = "3.5.1"
+rubato = "5.1.1"
 whisper-rs = "0.16.0"
