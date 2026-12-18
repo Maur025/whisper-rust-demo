@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
 
 use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -13,10 +14,26 @@ pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 
 pub type DynError = Box<dyn Error + Send + Sync>;
 
+/// Bloque capturado en un callback: mono mezclado más estadísticas por canal original.
+pub struct Block {
+    /// Instante en que corrió el callback (para medir huecos/jitter).
+    pub at: Instant,
+    pub mono: Vec<f32>,
+    /// Pico absoluto por canal.
+    pub ch_peak: Vec<f32>,
+    /// Suma de cuadrados por canal.
+    pub ch_energy: Vec<f64>,
+    /// Muestras crudas con |x| >= 0.999 (clipping).
+    pub clipped: u32,
+}
+
 /// Captura activa. Mientras viva, `rx` recibe bloques mono f32 a `sample_rate`.
 pub struct Capture {
-    pub rx: Receiver<Vec<f32>>,
+    pub rx: Receiver<Block>,
     pub sample_rate: u32,
+    pub channels: usize,
+    pub sample_format: String,
+    pub buffer_size: String,
     pub device_name: String,
     _stream: Stream,
 }
@@ -31,8 +48,10 @@ impl Capture {
         let config = device.default_input_config()?;
         let sample_rate: u32 = config.sample_rate() as u32;
         let channels = config.channels() as usize;
+        let sample_format = format!("{}", config.sample_format());
+        let buffer_size = format!("{:?}", config.buffer_size());
 
-        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let (tx, rx) = mpsc::channel::<Block>();
         let err_fn = |err| eprintln!("error en stream de audio: {err}");
 
         macro_rules! build {
@@ -40,7 +59,7 @@ impl Capture {
                 device.build_input_stream(
                     config.clone().into(),
                     move |data: &[$t], _: &_| {
-                        let _ = tx.send(to_mono(data, channels));
+                        let _ = tx.send(to_block(data, channels));
                     },
                     err_fn,
                     None,
@@ -57,18 +76,53 @@ impl Capture {
         };
         stream.play()?;
 
-        Ok(Self { rx, sample_rate, device_name, _stream: stream })
+        Ok(Self { rx, sample_rate, channels, sample_format, buffer_size, device_name, _stream: stream })
     }
 }
 
-/// Convierte muestras interleaved de cualquier formato a mono f32 (promedio de canales).
-fn to_mono<T: Sample>(data: &[T], channels: usize) -> Vec<f32>
+/// Convierte muestras interleaved de cualquier formato a un `Block`
+/// (mono = promedio de canales, más pico/energía por canal).
+fn to_block<T: Sample>(data: &[T], channels: usize) -> Block
 where
     f32: FromSample<T>,
 {
-    data.chunks(channels)
-        .map(|frame| frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32)
-        .collect()
+    let mut mono = Vec::with_capacity(data.len() / channels);
+    let mut ch_peak = vec![0f32; channels];
+    let mut ch_energy = vec![0f64; channels];
+    let mut clipped = 0u32;
+    for frame in data.chunks_exact(channels) {
+        let mut sum = 0f32;
+        for (i, &s) in frame.iter().enumerate() {
+            let v = f32::from_sample(s);
+            sum += v;
+            ch_peak[i] = ch_peak[i].max(v.abs());
+            ch_energy[i] += (v * v) as f64;
+            if v.abs() >= 0.999 {
+                clipped += 1;
+            }
+        }
+        mono.push(sum / channels as f32);
+    }
+    Block { at: Instant::now(), mono, ch_peak, ch_energy, clipped }
+}
+
+/// Normaliza el pico a `target` (0..1). La ganancia se limita a `max_gain`
+/// para no amplificar solo ruido. Devuelve la ganancia aplicada (lineal).
+pub fn normalize_peak(samples: &mut [f32], target: f32, max_gain: f32) -> f32 {
+    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    if peak < 1e-6 {
+        return 1.0;
+    }
+    let gain = (target / peak).min(max_gain);
+    for s in samples.iter_mut() {
+        *s *= gain;
+    }
+    gain
+}
+
+/// Nivel en dBFS (relativo a escala completa 1.0).
+pub fn dbfs(x: f32) -> f32 {
+    20.0 * x.max(1e-9).log10()
 }
 
 /// Remuestrea audio mono f32 de `from_rate` a 16 kHz.

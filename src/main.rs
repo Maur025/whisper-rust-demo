@@ -1,4 +1,5 @@
 mod audio;
+mod diag;
 
 use std::fs;
 use std::io::Write;
@@ -6,12 +7,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use audio::{Capture, DynError, WHISPER_SAMPLE_RATE};
+use audio::{Capture, DynError, WHISPER_SAMPLE_RATE, dbfs};
+use diag::Diag;
 
 const OUT_DIR: &str = "audio";
 const OUT_FILE: &str = "audio/captura.wav";
+/// Pico objetivo tras normalizar y ganancia máxima (~30 dB) para no inflar solo ruido.
+const NORM_TARGET: f32 = 0.9;
+const NORM_MAX_GAIN: f32 = 31.6;
 
 fn main() -> Result<(), DynError> {
     let running = Arc::new(AtomicBool::new(true));
@@ -21,15 +26,24 @@ fn main() -> Result<(), DynError> {
     }
 
     let capture = Capture::start_default()?;
-    println!("Micrófono: {} ({} Hz)", capture.device_name, capture.sample_rate);
+    println!(
+        "Micrófono: {} | {} Hz | {} canal(es) | formato {} | buffer {}",
+        capture.device_name,
+        capture.sample_rate,
+        capture.channels,
+        capture.sample_format,
+        capture.buffer_size
+    );
     println!("Habla ahora. Ctrl+C para terminar y guardar.\n");
 
     let mut recorded: Vec<f32> = Vec::new();
+    let mut diag = Diag::new(capture.channels);
     while running.load(Ordering::SeqCst) {
         match capture.rx.recv_timeout(Duration::from_millis(100)) {
             Ok(block) => {
-                print_meter(audio::rms(&block));
-                recorded.extend_from_slice(&block);
+                diag.update(&block);
+                print_meter(audio::rms(&block.mono));
+                recorded.extend_from_slice(&block.mono);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -42,7 +56,28 @@ fn main() -> Result<(), DynError> {
         return Ok(());
     }
 
-    let samples = audio::resample_to_16k(&recorded, capture.sample_rate)?;
+    diag.report(capture.sample_rate);
+
+    let t = Instant::now();
+    let mut samples = audio::resample_to_16k(&recorded, capture.sample_rate)?;
+    println!(
+        "\nResampleo {} Hz -> {} Hz: {} -> {} muestras en {} ms",
+        capture.sample_rate,
+        WHISPER_SAMPLE_RATE,
+        recorded.len(),
+        samples.len(),
+        t.elapsed().as_millis()
+    );
+
+    let peak_before = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    let gain = audio::normalize_peak(&mut samples, NORM_TARGET, NORM_MAX_GAIN);
+    println!(
+        "Normalización: pico {:.1} dBFS -> {:.1} dBFS (ganancia {:+.1} dB{})",
+        dbfs(peak_before),
+        dbfs(peak_before * gain),
+        dbfs(gain),
+        if gain >= NORM_MAX_GAIN { ", LIMITADA: señal demasiado baja" } else { "" }
+    );
     save_wav(&samples)?;
     println!(
         "Guardado {OUT_FILE}: {:.1} s, {} Hz mono",
@@ -55,7 +90,7 @@ fn main() -> Result<(), DynError> {
 /// Medidor de nivel en una sola línea.
 fn print_meter(rms: f32) {
     let level = ((rms * 8.0).min(1.0) * 40.0) as usize;
-    print!("\r[{:<40}] {:.3}", "#".repeat(level), rms);
+    print!("\r[{:<40}] {:.3} ({:6.1} dBFS)", "#".repeat(level), rms, dbfs(rms));
     let _ = std::io::stdout().flush();
 }
 
